@@ -14,9 +14,12 @@ const changeCookiesButton = document.getElementById('change-cookies-button');
 const mainView = document.getElementById('main-view');
 const urlInput = document.getElementById('url-input');
 const fetchButton = document.getElementById('fetch-button');
-const formatSelect = document.getElementById('format-select');
-const downloadButton = document.getElementById('download-button');
-const videoTitle = document.getElementById('video-title');
+const resultsBox = document.getElementById('results');
+const listHeader = document.getElementById('list-header');
+const listTitle = document.getElementById('list-title');
+const selectAllButton = document.getElementById('select-all-button');
+const rowsBox = document.getElementById('rows');
+const downloadSelectedButton = document.getElementById('download-selected-button');
 const progressBox = document.getElementById('progress');
 const progressBar = document.getElementById('progress-bar');
 const progressText = document.getElementById('progress-text');
@@ -24,6 +27,10 @@ const statusText = document.getElementById('status');
 
 let isFetching = false;
 let isDownloading = false;
+/** Last successful fetch: { url, isPlaylist, rows: [{ item, select, checkbox, button, state }] }. */
+let fetched = null;
+/** Resolves the running download's promise from the complete/error events. */
+let settleDownload = null;
 /** Guards against a second file dialog while one is already open. */
 let isImportingCookies = false;
 
@@ -60,22 +67,104 @@ function setProgress(percent, detail) {
   progressText.textContent = detail ? `${clamped.toFixed(1)}% — ${detail}` : `${clamped.toFixed(1)}%`;
 }
 
-function resetFormats(placeholder) {
-  formatSelect.innerHTML = '';
-  const option = document.createElement('option');
-  option.value = '';
-  option.textContent = placeholder;
-  formatSelect.appendChild(option);
-  formatSelect.disabled = true;
+function clearResults() {
+  fetched = null;
+  rowsBox.innerHTML = '';
+  resultsBox.classList.add('hidden');
 }
 
-/** Buttons must reflect both jobs at once: fetching during a download is still allowed to be blocked. */
+function selectedRows() {
+  return fetched ? fetched.rows.filter((row) => row.checkbox && row.checkbox.checked) : [];
+}
+
 function refreshButtons() {
-  fetchButton.disabled = isFetching || isDownloading;
+  const busy = isFetching || isDownloading;
+  fetchButton.disabled = busy;
   fetchButton.textContent = isFetching ? 'กำลังดึงข้อมูล...' : 'ดึงข้อมูล';
-  downloadButton.disabled = isDownloading || isFetching || formatSelect.value === '';
-  downloadButton.textContent = isDownloading ? 'กำลังดาวน์โหลด...' : 'ดาวน์โหลด';
   changeCookiesButton.disabled = isImportingCookies;
+  if (!fetched) {
+    return;
+  }
+  for (const row of fetched.rows) {
+    row.select.disabled = isDownloading;
+    if (row.checkbox) row.checkbox.disabled = isDownloading;
+    if (row.button) {
+      row.button.disabled = busy;
+      row.button.textContent = isDownloading ? 'กำลังโหลด...' : 'ดาวน์โหลด';
+    }
+  }
+  if (fetched.isPlaylist) {
+    const count = selectedRows().length;
+    const allSelected = count === fetched.rows.length;
+    selectAllButton.disabled = isDownloading;
+    selectAllButton.textContent = allSelected ? 'ไม่เลือกทั้งหมด' : 'เลือกทั้งหมด';
+    downloadSelectedButton.disabled = busy || count === 0;
+    downloadSelectedButton.textContent = isDownloading ? 'กำลังดาวน์โหลด...' : `ดาวน์โหลดที่เลือก (${count})`;
+  }
+}
+
+function makeSelect(formats) {
+  const select = document.createElement('select');
+  for (const format of formats) {
+    const option = document.createElement('option');
+    option.value = format.formatId;
+    option.textContent = format.label;
+    select.appendChild(option);
+  }
+  return select;
+}
+
+function makeRow(title, controls) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  const heading = document.createElement('p');
+  heading.className = 'row-title';
+  heading.textContent = title;
+  heading.title = title;
+  const line = document.createElement('div');
+  line.className = 'row-controls';
+  line.append(...controls);
+  row.append(heading, line);
+  rowsBox.appendChild(row);
+  return row;
+}
+
+/** Puts a small ✓ / ✗ / ... next to a playlist row's title. */
+function setRowState(row, text, kind) {
+  row.state.textContent = text;
+  row.state.className = kind ? `row-state ${kind}` : 'row-state';
+}
+
+function showResults(url, result) {
+  rowsBox.innerHTML = '';
+  fetched = { url, isPlaylist: Boolean(result.isPlaylist), rows: [] };
+  listHeader.classList.toggle('hidden', !fetched.isPlaylist);
+  downloadSelectedButton.classList.toggle('hidden', !fetched.isPlaylist);
+  rowsBox.classList.toggle('scroll', fetched.isPlaylist);
+
+  if (fetched.isPlaylist) {
+    listTitle.textContent = `${result.title || 'เพลย์ลิสต์'} — ${result.count} คลิป`;
+    for (const entry of result.entries) {
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.addEventListener('change', refreshButtons);
+      const select = makeSelect(result.formats);
+      const element = makeRow(`${entry.index}. ${entry.title}`, [checkbox, select]);
+      const state = document.createElement('span');
+      state.className = 'row-state';
+      element.firstChild.prepend(state);
+      fetched.rows.push({ item: entry.index, select, checkbox, state, title: entry.title });
+    }
+  } else {
+    const select = makeSelect(result.formats);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button button-primary';
+    button.addEventListener('click', () => downloadSingle());
+    makeRow(result.title || '(ไม่มีชื่อ)', [select, button]);
+    fetched.rows.push({ select, button });
+  }
+  resultsBox.classList.remove('hidden');
 }
 
 /** Exactly one of the two views is visible at any time. */
@@ -196,8 +285,7 @@ async function fetchFormats() {
 
   isFetching = true;
   refreshButtons();
-  videoTitle.textContent = '';
-  resetFormats('กำลังดึงข้อมูล...');
+  clearResults();
   progressBox.classList.add('hidden');
   setStatus('กำลังดึงข้อมูลวิดีโอ...', 'busy');
 
@@ -211,93 +299,121 @@ async function fetchFormats() {
   isFetching = false;
 
   if (!result || !result.ok) {
-    resetFormats('— ไม่มีข้อมูล —');
     setStatus((result && result.error) || 'ดึงข้อมูลไม่สำเร็จ', 'error');
     refreshButtons();
     return;
   }
 
-  formatSelect.innerHTML = '';
-  for (const format of result.formats) {
-    const option = document.createElement('option');
-    option.value = format.formatId;
-    option.textContent = format.label;
-    formatSelect.appendChild(option);
-  }
-  formatSelect.disabled = false;
-
+  showResults(url, result);
   if (result.isPlaylist) {
-    videoTitle.textContent = `เพลย์ลิสต์: ${result.title || '(ไม่มีชื่อ)'} — ${result.count} คลิป`;
-    setStatus(`พบเพลย์ลิสต์ ${result.count} คลิป จะโหลดทั้งหมดลงโฟลเดอร์ชื่อเดียวกับเพลย์ลิสต์ใน Downloads`, 'success');
+    setStatus(`พบ ${result.count} คลิป ติ๊กคลิปที่ต้องการแล้วกดดาวน์โหลด จะเก็บไว้ในโฟลเดอร์ชื่อเดียวกับเพลย์ลิสต์ใน Downloads`, 'success');
   } else {
-    videoTitle.textContent = result.title ? `วิดีโอ: ${result.title}` : '';
-    setStatus(`พบ ${result.formats.length} ตัวเลือก (วิดีโอ หรือ MP3 / WAV) เลือกแล้วกดดาวน์โหลดได้เลย`, 'success');
+    setStatus('เลือกความละเอียดหรือไฟล์เสียง แล้วกดดาวน์โหลดได้เลย', 'success');
   }
   refreshButtons();
 }
 
-async function startDownload() {
-  if (isDownloading || isFetching) {
+/**
+ * Starts one yt-dlp run and waits for its complete/error event.
+ * Resolves with { ok, filePath?, note?, error? }.
+ */
+async function runDownload(options) {
+  let result;
+  try {
+    result = await window.ytBridge.startDownload(options);
+  } catch (error) {
+    result = { ok: false, error: `เริ่มดาวน์โหลดไม่สำเร็จ: ${error && error.message ? error.message : String(error)}` };
+  }
+  if (!result || !result.ok) {
+    return { ok: false, error: (result && result.error) || 'เริ่มดาวน์โหลดไม่สำเร็จ' };
+  }
+  return new Promise((resolve) => {
+    settleDownload = resolve;
+  });
+}
+
+async function downloadSingle() {
+  if (isDownloading || isFetching || !fetched || fetched.isPlaylist) {
     return;
   }
-
-  const url = urlInput.value.trim();
-  const formatId = formatSelect.value;
-  if (url === '' || formatId === '') {
-    setStatus('กรุณาดึงข้อมูลและเลือกความละเอียดก่อน', 'error');
-    return;
-  }
-
   isDownloading = true;
   refreshButtons();
   setProgress(0, '');
-  setStatus('กำลังเริ่มดาวน์โหลด...', 'busy');
+  setStatus('กำลังดาวน์โหลด...', 'busy');
 
-  let result;
-  try {
-    result = await window.ytBridge.startDownload({ url, formatId });
-  } catch (error) {
-    result = {
-      ok: false,
-      error: `เริ่มดาวน์โหลดไม่สำเร็จ: ${error && error.message ? error.message : String(error)}`
-    };
-  }
+  const result = await runDownload({ url: fetched.url, formatId: fetched.rows[0].select.value });
 
-  // Only the handshake is awaited here; the rest arrives as events.
-  if (!result || !result.ok) {
-    isDownloading = false;
+  isDownloading = false;
+  if (result.ok) {
+    setProgress(100, '');
+    const note = result.note ? ` (${result.note})` : '';
+    setStatus(result.filePath ? `ดาวน์โหลดเสร็จแล้ว: ${result.filePath}${note}` : `ดาวน์โหลดเสร็จแล้ว${note}`, 'success');
+  } else {
     progressBox.classList.add('hidden');
-    setStatus((result && result.error) || 'เริ่มดาวน์โหลดไม่สำเร็จ', 'error');
-    refreshButtons();
+    setStatus(result.error, 'error');
+  }
+  refreshButtons();
+}
+
+/** Ticked playlist clips go one after another, each with its own quality. */
+async function downloadSelected() {
+  const rows = selectedRows();
+  if (isDownloading || isFetching || rows.length === 0) {
     return;
   }
+  isDownloading = true;
+  refreshButtons();
+  for (const row of fetched.rows) setRowState(row, '', '');
+  for (const row of rows) setRowState(row, '…', 'busy');
 
-  setStatus(`กำลังดาวน์โหลดไปที่: ${result.outputDir}`, 'busy');
+  let done = 0;
+  let failed = 0;
+  let folder = '';
+  for (const [i, row] of rows.entries()) {
+    currentLabel = `คลิป ${i + 1}/${rows.length}`;
+    setProgress(0, currentLabel);
+    setStatus(`กำลังโหลด ${currentLabel}: ${row.title}`, 'busy');
+    setRowState(row, '⇣', 'busy');
+    const result = await runDownload({ url: fetched.url, formatId: row.select.value, item: row.item });
+    if (result.ok) {
+      done += 1;
+      folder = result.filePath || folder;
+      setRowState(row, '✓', 'success');
+    } else {
+      failed += 1;
+      setRowState(row, '✗', 'error');
+      row.state.title = result.error;
+    }
+  }
+  currentLabel = '';
+
+  isDownloading = false;
+  setProgress(100, '');
+  const summary = failed > 0 ? `โหลดได้ ${done} คลิป, โหลดไม่ได้ ${failed} คลิป (ชี้ที่ ✗ เพื่อดูสาเหตุ)` : `โหลดครบ ${done} คลิป`;
+  setStatus(folder ? `${summary} — อยู่ที่ ${folder}` : summary, failed > 0 ? 'error' : 'success');
+  refreshButtons();
 }
+
+/** "คลิป 2/5" prefix for progress details while a playlist batch runs. */
+let currentLabel = '';
 
 window.ytBridge.subscribeDownload({
   onProgress: (payload) => {
     if (!payload || typeof payload.percent !== 'number') {
       return;
     }
-    setProgress(payload.percent, payload.detail || '');
+    const detail = [currentLabel, payload.detail].filter(Boolean).join(' — ');
+    setProgress(payload.percent, detail);
   },
   onComplete: (payload) => {
-    isDownloading = false;
-    setProgress(100, '');
-    const filePath = payload && payload.filePath ? payload.filePath : '';
-    // `note` is only present when the file went through the compatibility pass.
-    const note = payload && payload.note ? ` (${payload.note})` : '';
-    setStatus(
-      filePath ? `ดาวน์โหลดเสร็จแล้ว: ${filePath}${note}` : `ดาวน์โหลดเสร็จแล้ว${note}`,
-      'success'
-    );
-    refreshButtons();
+    const resolve = settleDownload;
+    settleDownload = null;
+    if (resolve) resolve({ ok: true, filePath: payload && payload.filePath, note: payload && payload.note });
   },
   onError: (payload) => {
-    isDownloading = false;
-    setStatus((payload && payload.message) || 'ดาวน์โหลดไม่สำเร็จ', 'error');
-    refreshButtons();
+    const resolve = settleDownload;
+    settleDownload = null;
+    if (resolve) resolve({ ok: false, error: (payload && payload.message) || 'ดาวน์โหลดไม่สำเร็จ' });
   }
 });
 
@@ -311,12 +427,14 @@ urlInput.addEventListener('keydown', (event) => {
   }
 });
 
-formatSelect.addEventListener('change', () => {
+selectAllButton.addEventListener('click', () => {
+  const selectAll = selectedRows().length !== fetched.rows.length;
+  for (const row of fetched.rows) row.checkbox.checked = selectAll;
   refreshButtons();
 });
 
-downloadButton.addEventListener('click', () => {
-  startDownload();
+downloadSelectedButton.addEventListener('click', () => {
+  downloadSelected();
 });
 
 openExtensionButton.addEventListener('click', () => {

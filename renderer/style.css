@@ -281,3 +281,105 @@ select:disabled {
   opacity: 0.45;
   cursor: default;
 }
+
+/* Fetch results: one row per clip — title, then [checkbox] quality [button]. */
+.results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.results.hidden,
+.list-header.hidden {
+  display: none;
+}
+
+.list-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.list-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.button-small {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rows.scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.row-title {
+  margin: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.row-controls select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--bg);
+}
+
+.row-controls input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.row-controls .button {
+  white-space: nowrap;
+}
+
+.row-state {
+  display: inline-block;
+  min-width: 0;
+  margin-right: 6px;
+  font-weight: 600;
+}
+
+.row-state:empty {
+  display: none;
+}
+
+.row-state.success { color: var(--ok); }
+.row-state.error { color: var(--error); }
+.row-state.busy { color: var(--muted); }

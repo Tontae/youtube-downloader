@@ -69,16 +69,18 @@
 
       <button id="fetch-button" type="button" class="button">ดึงข้อมูล</button>
 
-      <p id="video-title" class="video-title"></p>
-
-      <label class="field">
-        <span class="field-label">ความละเอียด / ไฟล์เสียง</span>
-        <select id="format-select" disabled>
-          <option value="">— ยังไม่ได้ดึงข้อมูล —</option>
-        </select>
-      </label>
-
-      <button id="download-button" type="button" class="button button-primary" disabled>ดาวน์โหลด</button>
+      <!-- Empty until a fetch succeeds. One video = one row with its own
+           download button; a playlist = scrollable rows with checkboxes. -->
+      <section id="results" class="results hidden">
+        <div id="list-header" class="list-header hidden">
+          <span id="list-title" class="list-title"></span>
+          <button id="select-all-button" type="button" class="button button-small">เลือกทั้งหมด</button>
+        </div>
+        <div id="rows" class="rows"></div>
+        <button id="download-selected-button" type="button" class="button button-primary hidden" disabled>
+          ดาวน์โหลดที่เลือก
+        </button>
+      </section>
 
       <div id="progress" class="progress hidden">
         <div class="progress-track">

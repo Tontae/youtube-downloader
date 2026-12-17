@@ -715,9 +715,9 @@ function isPlaylistUrl(url) {
 /** Each video in a list has its own formats, so a list offers height caps instead of format ids. */
 const PLAYLIST_HEIGHTS = { 'list:1080': 1080, 'list:720': 720, 'list:480': 480 };
 const PLAYLIST_CHOICES = [
-  { formatId: 'list:1080', label: 'ทั้งลิสต์ — สูงสุด 1080p (mp4)' },
-  { formatId: 'list:720', label: 'ทั้งลิสต์ — สูงสุด 720p (mp4)' },
-  { formatId: 'list:480', label: 'ทั้งลิสต์ — สูงสุด 480p (mp4)' }
+  { formatId: 'list:1080', label: 'สูงสุด 1080p (mp4)' },
+  { formatId: 'list:720', label: 'สูงสุด 720p (mp4)' },
+  { formatId: 'list:480', label: 'สูงสุด 480p (mp4)' }
 ];
 
 async function fetchPlaylistInfo(url, cookieArgs) {
@@ -741,7 +741,8 @@ async function fetchPlaylistInfo(url, cookieArgs) {
     console.error('[main] could not parse playlist metadata:', describeError(error));
     return { ok: false, error: 'อ่านข้อมูลเพลย์ลิสต์ไม่ได้ (รูปแบบข้อมูลไม่ถูกต้อง)' };
   }
-  const count = Array.isArray(info.entries) ? info.entries.length : 0;
+  const entries = Array.isArray(info.entries) ? info.entries : [];
+  const count = entries.length;
   if (count === 0) {
     return { ok: false, error: 'เพลย์ลิสต์นี้ว่าง หรือเป็นแบบส่วนตัว' };
   }
@@ -750,10 +751,12 @@ async function fetchPlaylistInfo(url, cookieArgs) {
     isPlaylist: true,
     count,
     title: typeof info.title === 'string' ? info.title : '',
-    formats: [
-      ...PLAYLIST_CHOICES,
-      ...AUDIO_CHOICES.map((choice) => ({ ...choice, label: `ทั้งลิสต์ — ${choice.label}` }))
-    ]
+    // index is the 1-based playlist position that --playlist-items takes.
+    entries: entries.map((entry, i) => ({
+      index: i + 1,
+      title: entry && typeof entry.title === 'string' ? entry.title : `คลิปที่ ${i + 1}`
+    })),
+    formats: [...PLAYLIST_CHOICES, ...AUDIO_CHOICES]
   };
 }
 
@@ -788,6 +791,11 @@ ipcMain.handle('start-download', async (_event, options) => {
   if (!validChoice) {
     return { ok: false, error: 'กรุณากดดึงข้อมูลแล้วเลือกความละเอียดก่อนดาวน์โหลด' };
   }
+  // Optional: one playlist position, so each ticked clip can have its own quality.
+  const item = request.item;
+  if (item !== undefined && !(isPlaylist && Number.isInteger(item) && item > 0)) {
+    return { ok: false, error: 'ลำดับคลิปในเพลย์ลิสต์ไม่ถูกต้อง' };
+  }
 
   const cookies = cookieArgsOrError();
   if (!cookies.ok) {
@@ -812,7 +820,13 @@ ipcMain.handle('start-download', async (_event, options) => {
   // A list goes into its own folder. --ignore-errors
   // keeps one private or removed video from stopping the rest.
   const playlistArgs = isPlaylist
-    ? ['--yes-playlist', '--ignore-errors', '-o', `%(playlist_title)s/${OUTPUT_TEMPLATE}`]
+    ? [
+        '--yes-playlist',
+        '--ignore-errors',
+        ...(item ? ['--playlist-items', String(item)] : []),
+        '-o',
+        `%(playlist_title)s/${OUTPUT_TEMPLATE}`
+      ]
     : ['--no-playlist', '-o', OUTPUT_TEMPLATE];
 
   const args = [
