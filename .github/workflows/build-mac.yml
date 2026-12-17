@@ -100,12 +100,16 @@ jobs:
 
       - run: npm ci
 
-      # Same ffmpeg build the app has been tested with locally (gyan.dev essentials).
+      # Same ffmpeg build the app has been tested with locally (gyan.dev
+      # essentials), taken from gyan's GitHub mirror: www.gyan.dev answers
+      # GitHub's runners with 503.
       - name: Fetch yt-dlp and ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force bin | Out-Null
           Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile bin/yt-dlp.exe
-          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip
+          gh release download --repo GyanD/codexffmpeg --pattern '*-essentials_build.zip' --output ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-x
           Copy-Item (Get-ChildItem ffmpeg-x -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName bin/
           Remove-Item -Recurse -Force ffmpeg.zip, ffmpeg-x
