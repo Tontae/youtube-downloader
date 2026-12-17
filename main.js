@@ -77,7 +77,9 @@ const YT_DLP_ENV = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
  *  its own console window, and taskkill /T already handles the tree. */
 const PROCESS_GROUP_OPTIONS = IS_WINDOWS ? {} : { detached: true };
 
-const OUTPUT_TEMPLATE = '%(title)s [%(id)s].%(ext)s';
+// Just the title as shown on YouTube; yt-dlp only swaps out characters the
+// file system forbids (e.g. ':' or '?').
+const OUTPUT_TEMPLATE = '%(title)s.%(ext)s';
 /** YouTube now 403s anonymous requests for most formats. Reading the cookie DB
  *  straight from Chrome/Edge fails on this machine (App-Bound Encryption breaks
  *  yt-dlp's DPAPI decrypt, see yt-dlp#10927), so instead we read a Netscape-format
@@ -660,6 +662,10 @@ ipcMain.handle('fetch-formats', async (_event, rawUrl) => {
     return cookies;
   }
 
+  if (isPlaylistUrl(validated.url)) {
+    return fetchPlaylistInfo(validated.url, cookies.args);
+  }
+
   const result = await runYtDlp(
     ['-J', '--no-playlist', ...JS_CHALLENGE_ARGS, ...cookies.args, validated.url],
     METADATA_TIMEOUT_MS
@@ -696,6 +702,61 @@ ipcMain.handle('fetch-formats', async (_event, rawUrl) => {
   return { ok: true, title: typeof info.title === 'string' ? info.title : '', formats: [...formats, ...AUDIO_CHOICES] };
 });
 
+/**
+ * Only a playlist page link (youtube.com/playlist?list=...) downloads the whole
+ * list. A watch link that merely carries &list= is still one video: that is
+ * what people copy while watching, and "list=RD..." mixes never end.
+ */
+function isPlaylistUrl(url) {
+  const parsed = new URL(url);
+  return parsed.pathname === '/playlist' && parsed.searchParams.has('list');
+}
+
+/** Each video in a list has its own formats, so a list offers height caps instead of format ids. */
+const PLAYLIST_HEIGHTS = { 'list:1080': 1080, 'list:720': 720, 'list:480': 480 };
+const PLAYLIST_CHOICES = [
+  { formatId: 'list:1080', label: 'ทั้งลิสต์ — สูงสุด 1080p (mp4)' },
+  { formatId: 'list:720', label: 'ทั้งลิสต์ — สูงสุด 720p (mp4)' },
+  { formatId: 'list:480', label: 'ทั้งลิสต์ — สูงสุด 480p (mp4)' }
+];
+
+async function fetchPlaylistInfo(url, cookieArgs) {
+  // --flat-playlist lists the entries without resolving every video, so even a
+  // long list answers in seconds.
+  const result = await runYtDlp(
+    ['-J', '--flat-playlist', '--yes-playlist', ...JS_CHALLENGE_ARGS, ...cookieArgs, url],
+    METADATA_TIMEOUT_MS
+  );
+  if (!result.ok) {
+    return result;
+  }
+  if (result.code !== 0) {
+    const detail = extractYtDlpError(result.stderr);
+    return { ok: false, error: detail ? `ดึงข้อมูลเพลย์ลิสต์ไม่สำเร็จ: ${detail}` : 'ดึงข้อมูลเพลย์ลิสต์ไม่สำเร็จ' };
+  }
+  let info;
+  try {
+    info = JSON.parse(result.stdout);
+  } catch (error) {
+    console.error('[main] could not parse playlist metadata:', describeError(error));
+    return { ok: false, error: 'อ่านข้อมูลเพลย์ลิสต์ไม่ได้ (รูปแบบข้อมูลไม่ถูกต้อง)' };
+  }
+  const count = Array.isArray(info.entries) ? info.entries.length : 0;
+  if (count === 0) {
+    return { ok: false, error: 'เพลย์ลิสต์นี้ว่าง หรือเป็นแบบส่วนตัว' };
+  }
+  return {
+    ok: true,
+    isPlaylist: true,
+    count,
+    title: typeof info.title === 'string' ? info.title : '',
+    formats: [
+      ...PLAYLIST_CHOICES,
+      ...AUDIO_CHOICES.map((choice) => ({ ...choice, label: `ทั้งลิสต์ — ${choice.label}` }))
+    ]
+  };
+}
+
 /** Audio-only choices appended after the resolutions. The ids contain ':' so
  *  they can never collide with a real yt-dlp format id. */
 const AUDIO_CHOICES = [
@@ -719,8 +780,13 @@ ipcMain.handle('start-download', async (_event, options) => {
   // and this string is interpolated into the -f expression.
   const formatId = typeof request.formatId === 'string' ? request.formatId.trim() : '';
   const audioFormat = Object.hasOwn(AUDIO_FORMATS, formatId) ? AUDIO_FORMATS[formatId] : null;
-  if (!audioFormat && !/^[\w.+-]+$/.test(formatId)) {
-    return { ok: false, error: 'กรุณาเลือกความละเอียดก่อนดาวน์โหลด' };
+  const isPlaylist = isPlaylistUrl(validated.url);
+  const playlistHeight = Object.hasOwn(PLAYLIST_HEIGHTS, formatId) ? PLAYLIST_HEIGHTS[formatId] : null;
+  const validChoice = isPlaylist
+    ? Boolean(audioFormat || playlistHeight)
+    : Boolean(audioFormat || /^[\w.+-]+$/.test(formatId));
+  if (!validChoice) {
+    return { ok: false, error: 'กรุณากดดึงข้อมูลแล้วเลือกความละเอียดก่อนดาวน์โหลด' };
   }
 
   const cookies = cookieArgsOrError();
@@ -736,14 +802,24 @@ ipcMain.handle('start-download', async (_event, options) => {
   // best VBR setting for mp3 and is ignored by lossless wav.
   const formatArgs = audioFormat
     ? ['-f', 'bestaudio/best', '-x', '--audio-format', audioFormat, '--audio-quality', '0']
-    : // m4a is AAC, so preferring it skips the audio half of the compatibility pass.
-      ['-f', `${formatId}+bestaudio[ext=m4a]/${formatId}+bestaudio/best`, '--merge-output-format', 'mp4'];
+    : playlistHeight
+      ? // Per video: the tallest stream up to the cap, h264/AAC first so most
+        // files need no compatibility re-encode afterwards.
+        ['-f', 'bv*+ba/b', '-S', `res:${playlistHeight},vcodec:h264,acodec:aac`, '--merge-output-format', 'mp4']
+      : // m4a is AAC, so preferring it skips the audio half of the compatibility pass.
+        ['-f', `${formatId}+bestaudio[ext=m4a]/${formatId}+bestaudio/best`, '--merge-output-format', 'mp4'];
+
+  // A list goes into its own folder. --ignore-errors
+  // keeps one private or removed video from stopping the rest.
+  const playlistArgs = isPlaylist
+    ? ['--yes-playlist', '--ignore-errors', '-o', `%(playlist_title)s/${OUTPUT_TEMPLATE}`]
+    : ['--no-playlist', '-o', OUTPUT_TEMPLATE];
 
   const args = [
     ...formatArgs,
     '--ffmpeg-location',
     FFMPEG_PATH,
-    '--no-playlist',
+    ...playlistArgs,
     ...JS_CHALLENGE_ARGS,
     ...cookies.args,
     // --newline puts every progress update on its own line instead of rewriting
@@ -753,15 +829,19 @@ ipcMain.handle('start-download', async (_event, options) => {
     // normal output below instead.
     '--newline',
     '--no-color',
-    '-o',
-    OUTPUT_TEMPLATE,
+    // Windows consoles default to a legacy code page, which turns Thai and
+    // symbol characters in the printed paths into '?', so the finished file
+    // could not be found for the compatibility pass. Force UTF-8 to match
+    // the utf8 decoding of stdout.
+    '--encoding',
+    'utf-8',
     '-P',
     outputDir,
     validated.url
   ];
 
   try {
-    startDownloadProcess(args, outputDir, Boolean(audioFormat));
+    startDownloadProcess(args, outputDir, Boolean(audioFormat), isPlaylist);
   } catch (error) {
     return { ok: false, error: `เริ่มดาวน์โหลดไม่สำเร็จ: ${describeError(error)}` };
   }
@@ -775,7 +855,7 @@ function sendToRenderer(channel, payload) {
   }
 }
 
-function startDownloadProcess(args, outputDir, audioOnly) {
+function startDownloadProcess(args, outputDir, audioOnly, isPlaylist) {
   const child = spawn(YT_DLP_PATH, args, { windowsHide: true, ...PROCESS_GROUP_OPTIONS, env: YT_DLP_ENV });
   activeDownload = child;
 
@@ -786,7 +866,13 @@ function startDownloadProcess(args, outputDir, audioOnly) {
   // 'close' — without this flag the generic "close code -4058" message from
   // 'close' overwrites the specific ENOENT message 'error' already sent.
   let spawnFailed = false;
-  const progressState = { streamsSeen: 0, lastPercent: 0, expectedStreams: audioOnly ? 1 : 2 };
+  const progressState = { streamsSeen: 0, lastPercent: 0, expectedStreams: audioOnly ? 1 : 2, item: 0, total: 0 };
+  // Playlist only: the last path seen for each item is that item's final file.
+  const itemPaths = new Map();
+  const capture = (captured) => {
+    finalPath = captured;
+    itemPaths.set(progressState.item, captured);
+  };
 
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
@@ -800,7 +886,7 @@ function startDownloadProcess(args, outputDir, audioOnly) {
     for (const line of lines) {
       const captured = handleDownloadLine(line, progressState);
       if (captured) {
-        finalPath = captured;
+        capture(captured);
       }
     }
   });
@@ -824,9 +910,23 @@ function startDownloadProcess(args, outputDir, audioOnly) {
     if (stdoutTail !== '') {
       const captured = handleDownloadLine(stdoutTail, progressState);
       if (captured) {
-        finalPath = captured;
+        capture(captured);
       }
       stdoutTail = '';
+    }
+
+    // With --ignore-errors a list exits non-zero when any video failed, but
+    // everything else was still downloaded, so that counts as done.
+    if (isPlaylist && itemPaths.size > 0) {
+      const paths = [...itemPaths.values()];
+      const failedCount = (stderr.match(/^ERROR:/gm) || []).length;
+      sendToRenderer('download-progress', { percent: 100, detail: 'ดาวน์โหลดเสร็จสมบูรณ์' });
+      finalizePlaylist(paths, path.dirname(paths[0]), failedCount, audioOnly).catch((error) => {
+        activeDownload = null;
+        console.error('[main] playlist finalize crashed:', describeError(error));
+        sendToRenderer('download-complete', { filePath: path.dirname(paths[0]) });
+      });
+      return;
     }
 
     if (code === 0) {
@@ -865,86 +965,100 @@ function startDownloadProcess(args, outputDir, audioOnly) {
  * complete. Anything that goes wrong here still reports success with the
  * original file: a playable-but-awkward file beats losing the download.
  */
+async function makeEditorCompatible(finalPath) {
+  if (!finalPath || !fs.existsSync(finalPath)) {
+    // The output path could not be read out of yt-dlp's output; nothing to probe.
+    return undefined;
+  }
+
+  // No output file, so ffmpeg prints the stream list and exits non-zero. That
+  // exit code is expected and ignored; only the text matters.
+  const probe = await runFfmpeg(['-i', finalPath], PROBE_TIMEOUT_MS);
+  const codecs = probe.ok ? parseStreamCodecs(probe.stderr) : { video: '', audio: '' };
+
+  if (codecs.video === '' && codecs.audio === '') {
+    console.error('[main] could not read codecs from ffmpeg output; skipping the compatibility pass');
+    return undefined;
+  }
+
+  const needsVideo = codecs.video !== '' && codecs.video !== 'h264';
+  const needsAudio = codecs.audio !== '' && codecs.audio !== 'aac';
+  if (!needsVideo && !needsAudio) {
+    return undefined;
+  }
+
+  const totalSeconds = probe.ok ? parseTimestampSeconds(probe.stderr, 'Duration:') : null;
+  sendToRenderer('download-progress', { percent: 100, detail: 'กำลังแปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อ...' });
+
+  // Written next to the original and renamed over it at the end, so the name
+  // the user was told about never changes.
+  const tempPath = `${finalPath}.tmp.mp4`;
+  // Many YouTube VP9 sources are 10-bit; without forcing 8-bit yuv420p the
+  // encoder would produce High10 output that Premiere/AE often refuse to open.
+  const libx264 = ['-c:v', 'libx264', '-crf', '18', '-preset', 'medium', '-pix_fmt', 'yuv420p'];
+  const videoChoices = !needsVideo
+    ? [['-c:v', 'copy']]
+    : process.platform === 'darwin'
+      ? // The Mac's hardware encoder is several times faster than libx264. It has
+        // no CRF mode, so a bitrate is picked from the height; libx264 is the
+        // fallback for Macs (or VMs) where VideoToolbox will not start.
+        [['-c:v', 'h264_videotoolbox', '-b:v', videoToolboxBitrate(probe.stderr), '-pix_fmt', 'yuv420p'], libx264]
+      : [libx264];
+  const audioArgs = needsAudio ? ['-c:a', 'aac', '-b:a', '192k'] : ['-c:a', 'copy'];
+
+  let pass;
+  for (const videoArgs of videoChoices) {
+    pass = await transcodePass([...['-y', '-i', finalPath], ...videoArgs, ...audioArgs, tempPath], totalSeconds);
+    if (pass.ok && pass.code === 0) {
+      break;
+    }
+    console.error(`[main] ${videoArgs[1]} pass failed:`, pass.ok ? extractFfmpegError(pass.stderr) : pass.error);
+    removeIfPresent(tempPath);
+  }
+  if (!pass.ok || pass.code !== 0) {
+    return 'แปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อไม่สำเร็จ ไฟล์ที่ได้เป็นไฟล์ต้นฉบับ';
+  }
+
+  try {
+    // A plain rename (no unlink first) is atomic on Windows — it replaces the
+    // destination in one step, so a crash mid-way can never leave neither file.
+    fs.renameSync(tempPath, finalPath);
+  } catch (error) {
+    console.error('[main] could not replace the original with the converted file:', describeError(error));
+    return 'แปลงไฟล์เสร็จแล้วแต่เปลี่ยนชื่อไฟล์ไม่สำเร็จ ไฟล์ต้นฉบับยังอยู่';
+  }
+
+  sendToRenderer('download-progress', { percent: 100, detail: 'แปลงไฟล์เสร็จสมบูรณ์' });
+  return 'แปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อแล้ว (h264/AAC)';
+}
+
+
 async function finalizeDownload(finalPath, outputDir) {
   try {
-    if (!finalPath || !fs.existsSync(finalPath)) {
-      // The output path could not be read out of yt-dlp's output; nothing to probe.
-      sendToRenderer('download-complete', { filePath: finalPath || outputDir });
-      return;
-    }
+    const note = await makeEditorCompatible(finalPath);
+    sendToRenderer('download-complete', { filePath: finalPath || outputDir, note });
+  } finally {
+    activeDownload = null;
+  }
+}
 
-    // No output file, so ffmpeg prints the stream list and exits non-zero. That
-    // exit code is expected and ignored; only the text matters.
-    const probe = await runFfmpeg(['-i', finalPath], PROBE_TIMEOUT_MS);
-    const codecs = probe.ok ? parseStreamCodecs(probe.stderr) : { video: '', audio: '' };
-
-    if (codecs.video === '' && codecs.audio === '') {
-      console.error('[main] could not read codecs from ffmpeg output; skipping the compatibility pass');
-      sendToRenderer('download-complete', { filePath: finalPath });
-      return;
-    }
-
-    const needsVideo = codecs.video !== '' && codecs.video !== 'h264';
-    const needsAudio = codecs.audio !== '' && codecs.audio !== 'aac';
-    if (!needsVideo && !needsAudio) {
-      sendToRenderer('download-complete', { filePath: finalPath });
-      return;
-    }
-
-    const totalSeconds = probe.ok ? parseTimestampSeconds(probe.stderr, 'Duration:') : null;
-    sendToRenderer('download-progress', { percent: 100, detail: 'กำลังแปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อ...' });
-
-    // Written next to the original and renamed over it at the end, so the name
-    // the user was told about never changes.
-    const tempPath = `${finalPath}.tmp.mp4`;
-    // Many YouTube VP9 sources are 10-bit; without forcing 8-bit yuv420p the
-    // encoder would produce High10 output that Premiere/AE often refuse to open.
-    const libx264 = ['-c:v', 'libx264', '-crf', '18', '-preset', 'medium', '-pix_fmt', 'yuv420p'];
-    const videoChoices = !needsVideo
-      ? [['-c:v', 'copy']]
-      : process.platform === 'darwin'
-        ? // The Mac's hardware encoder is several times faster than libx264. It has
-          // no CRF mode, so a bitrate is picked from the height; libx264 is the
-          // fallback for Macs (or VMs) where VideoToolbox will not start.
-          [['-c:v', 'h264_videotoolbox', '-b:v', videoToolboxBitrate(probe.stderr), '-pix_fmt', 'yuv420p'], libx264]
-        : [libx264];
-    const audioArgs = needsAudio ? ['-c:a', 'aac', '-b:a', '192k'] : ['-c:a', 'copy'];
-
-    let pass;
-    for (const videoArgs of videoChoices) {
-      pass = await transcodePass([...['-y', '-i', finalPath], ...videoArgs, ...audioArgs, tempPath], totalSeconds);
-      if (pass.ok && pass.code === 0) {
-        break;
+/** Runs the compatibility pass on every playlist file, one at a time. */
+async function finalizePlaylist(paths, folder, failedCount, audioOnly) {
+  try {
+    let convertFailed = 0;
+    if (!audioOnly) {
+      for (const [index, filePath] of paths.entries()) {
+        sendToRenderer('download-progress', { percent: 100, detail: `ตรวจไฟล์ ${index + 1}/${paths.length}...` });
+        const note = await makeEditorCompatible(filePath);
+        if (note && note.includes('ไม่สำเร็จ')) {
+          convertFailed += 1;
+        }
       }
-      console.error(`[main] ${videoArgs[1]} pass failed:`, pass.ok ? extractFfmpegError(pass.stderr) : pass.error);
-      removeIfPresent(tempPath);
     }
-    if (!pass.ok || pass.code !== 0) {
-      sendToRenderer('download-complete', {
-        filePath: finalPath,
-        note: 'แปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อไม่สำเร็จ ไฟล์ที่ได้เป็นไฟล์ต้นฉบับ'
-      });
-      return;
-    }
-
-    try {
-      // A plain rename (no unlink first) is atomic on Windows — it replaces the
-      // destination in one step, so a crash mid-way can never leave neither file.
-      fs.renameSync(tempPath, finalPath);
-    } catch (error) {
-      console.error('[main] could not replace the original with the converted file:', describeError(error));
-      sendToRenderer('download-complete', {
-        filePath: finalPath,
-        note: 'แปลงไฟล์เสร็จแล้วแต่เปลี่ยนชื่อไฟล์ไม่สำเร็จ ไฟล์ต้นฉบับยังอยู่'
-      });
-      return;
-    }
-
-    sendToRenderer('download-progress', { percent: 100, detail: 'แปลงไฟล์เสร็จสมบูรณ์' });
-    sendToRenderer('download-complete', {
-      filePath: finalPath,
-      note: 'แปลงไฟล์ให้เข้ากับโปรแกรมตัดต่อแล้ว (h264/AAC)'
-    });
+    const parts = [`โหลดได้ ${paths.length} คลิป`];
+    if (failedCount > 0) parts.push(`โหลดไม่ได้ ${failedCount} คลิป`);
+    if (convertFailed > 0) parts.push(`แปลงไฟล์ไม่สำเร็จ ${convertFailed} คลิป`);
+    sendToRenderer('download-complete', { filePath: folder, note: parts.join(', ') });
   } finally {
     activeDownload = null;
   }
@@ -1020,10 +1134,21 @@ function handleDownloadLine(rawLine, state) {
     return '';
   }
 
+  // Playlist: each item restarts the per-video progress phases.
+  const item = /^\[download\] Downloading (?:item|video) (\d+) of (\d+)/.exec(line);
+  if (item) {
+    state.item = Number(item[1]);
+    state.total = Number(item[2]);
+    state.streamsSeen = 0;
+    state.lastPercent = 0;
+    reportProgress(state, 0, 'เริ่มคลิปถัดไป...');
+    return '';
+  }
+
   const progress = /^\[download\]\s+(\d+(?:\.\d+)?)%/.exec(line);
   if (progress) {
     const percent = computeOverallPercent(state, Number(progress[1]));
-    sendToRenderer('download-progress', { percent, detail: line });
+    reportProgress(state, percent, line);
     return '';
   }
 
@@ -1033,7 +1158,7 @@ function handleDownloadLine(rawLine, state) {
   const merged = /^\[Merger\] Merging formats into "(.+)"$/.exec(line);
   if (merged) {
     state.lastPercent = 100;
-    sendToRenderer('download-progress', { percent: 100, detail: 'กำลังรวมไฟล์ภาพและเสียง...' });
+    reportProgress(state, 100, 'กำลังรวมไฟล์ภาพและเสียง...');
     return merged[1];
   }
   // A single-format fallback (no separate audio to merge) still gets remuxed
@@ -1044,14 +1169,14 @@ function handleDownloadLine(rawLine, state) {
   const remuxed = /^\[VideoRemuxer\].*Destination:\s*(.+)$/.exec(line);
   if (remuxed) {
     state.lastPercent = 100;
-    sendToRenderer('download-progress', { percent: 100, detail: 'กำลังแปลงไฟล์คอนเทนเนอร์...' });
+    reportProgress(state, 100, 'กำลังแปลงไฟล์คอนเทนเนอร์...');
     return remuxed[1];
   }
   // Audio-only: the converted .mp3/.wav replaces the downloaded stream.
   const extracted = /^\[ExtractAudio\] Destination:\s*(.+)$/.exec(line);
   if (extracted) {
     state.lastPercent = 100;
-    sendToRenderer('download-progress', { percent: 100, detail: 'กำลังแปลงเป็นไฟล์เสียง...' });
+    reportProgress(state, 100, 'กำลังแปลงเป็นไฟล์เสียง...');
     return extracted[1];
   }
   const destination = /^\[download\] Destination:\s*(.+)$/.exec(line);
@@ -1062,11 +1187,21 @@ function handleDownloadLine(rawLine, state) {
   const alreadyDone = /^\[download\]\s+(.+?) has already been downloaded$/.exec(line);
   if (alreadyDone) {
     state.lastPercent = 100;
-    sendToRenderer('download-progress', { percent: 100, detail: line });
+    reportProgress(state, 100, line);
     return alreadyDone[1];
   }
 
   return '';
+}
+
+/** Sends one video's percent, scaled to the whole list when a playlist is running. */
+function reportProgress(state, percent, detail) {
+  if (state.total > 0) {
+    const overall = Math.min(100, ((state.item - 1) * 100 + percent) / state.total);
+    sendToRenderer('download-progress', { percent: overall, detail: `คลิปที่ ${state.item}/${state.total} — ${detail}` });
+    return;
+  }
+  sendToRenderer('download-progress', { percent, detail });
 }
 
 /**

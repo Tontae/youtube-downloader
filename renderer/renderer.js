@@ -226,8 +226,13 @@ async function fetchFormats() {
   }
   formatSelect.disabled = false;
 
-  videoTitle.textContent = result.title ? `วิดีโอ: ${result.title}` : '';
-  setStatus(`พบ ${result.formats.length} ตัวเลือก (วิดีโอ หรือ MP3 / WAV) เลือกแล้วกดดาวน์โหลดได้เลย`, 'success');
+  if (result.isPlaylist) {
+    videoTitle.textContent = `เพลย์ลิสต์: ${result.title || '(ไม่มีชื่อ)'} — ${result.count} คลิป`;
+    setStatus(`พบเพลย์ลิสต์ ${result.count} คลิป จะโหลดทั้งหมดลงโฟลเดอร์ชื่อเดียวกับเพลย์ลิสต์ใน Downloads`, 'success');
+  } else {
+    videoTitle.textContent = result.title ? `วิดีโอ: ${result.title}` : '';
+    setStatus(`พบ ${result.formats.length} ตัวเลือก (วิดีโอ หรือ MP3 / WAV) เลือกแล้วกดดาวน์โหลดได้เลย`, 'success');
+  }
   refreshButtons();
 }
 
